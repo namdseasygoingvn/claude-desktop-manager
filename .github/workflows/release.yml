@@ -143,8 +143,9 @@ jobs:
 
       - run: npm ci
 
-      # Builds, signs the updater artifacts, uploads them to this repo's draft and
-      # merges the platform into latest.json. releaseBody becomes its `notes` field.
+      # Builds, signs the updater artifacts and uploads them to this repo's draft.
+      # latest.json is left to `publish`: the matrix jobs finish together, and two of
+      # them replacing the same asset at once failed one upload with Not Found.
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -160,7 +161,7 @@ jobs:
           repo: claude-desktop-manager
           releaseId: ${{ needs.version.outputs.release_id }}
           tagName: v${{ needs.version.outputs.version }}
-          releaseBody: ${{ env.RELEASE_BODY }}
+          includeUpdaterJson: false
           args: --target ${{ matrix.target }}
 
       # An unsealed arm64 bundle is reported as damaged and cannot be opened;
@@ -182,20 +183,37 @@ jobs:
       GH_REPO: ${{ github.repository }}
       ID: ${{ needs.version.outputs.release_id }}
     steps:
-      - name: Check latest.json covers every signed artifact
+      # One writer, after every build: each signed artifact becomes the updater entries
+      # tauri-action used to write, and a missing platform fails before publishing.
+      - name: Write latest.json from the signed artifacts
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          gh api --paginate "repos/$GH_REPO/releases/$ID/assets" > assets.json
-          gh api "repos/$GH_REPO/releases/assets/$(
-            jq -r '.[] | select(.name == "latest.json") | .id' assets.json
-          )" -H 'Accept: application/octet-stream' > latest.json
-          MISSING=$(jq -r --slurpfile latest latest.json '
-            [.[].name | select(endswith(".sig")) | rtrimstr(".sig")]
-            - [$latest[0].platforms[].url | split("/") | last]
-            | join(" ")' assets.json)
+          TAG="v$VERSION"
+          gh api --paginate "repos/$GH_REPO/releases/$ID/assets" --jq '.[] | select(.name | endswith(".sig")) | "\(.id) \(.name)"' > sigs.txt
+          echo '{}' > platforms.json
+          while read -r ASSET NAME; do
+            case "$NAME" in
+              *_aarch64.app.tar.gz.sig) KEYS="darwin-aarch64 darwin-aarch64-app" ;;
+              *_x64.app.tar.gz.sig) KEYS="darwin-x86_64 darwin-x86_64-app" ;;
+              *_x64-setup.exe.sig) KEYS="windows-x86_64 windows-x86_64-nsis" ;;
+              *) echo "::error::no updater platform for $NAME"; exit 1 ;;
+            esac
+            SIG=$(gh api "repos/$GH_REPO/releases/assets/$ASSET" -H 'Accept: application/octet-stream')
+            URL="https://github.com/$GH_REPO/releases/download/$TAG/${NAME%.sig}"
+            for KEY in $KEYS; do
+              jq --arg k "$KEY" --arg s "$SIG" --arg u "$URL" '.[$k] = {signature: $s, url: $u}' platforms.json > next.json
+              mv next.json platforms.json
+            done
+          done < sigs.txt
+          MISSING=$(jq -r '["darwin-aarch64", "darwin-x86_64", "windows-x86_64"] - keys | join(" ")' platforms.json)
           if [ -n "$MISSING" ]; then
-            echo "::error::latest.json has no entry for: $MISSING"
+            echo "::error::no signed artifact for: $MISSING"
             exit 1
           fi
+          jq -n --arg v "$VERSION" --arg n "$RELEASE_BODY" --arg d "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
+            --slurpfile p platforms.json '{version: $v, notes: $n, pub_date: $d, platforms: $p[0]}' > latest.json
+          gh release upload "$TAG" latest.json --clobber
 
       - name: Publish
         run: gh api -X PATCH "repos/$GH_REPO/releases/$ID" -F draft=false
